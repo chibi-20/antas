@@ -373,10 +373,18 @@ tailwind.config = {
 <?php if ($user): ?>
 <?php $notifications = get_notifications($user); $notifCount = notification_count($user); ?>
 <div class="flex min-h-screen">
-  <aside class="w-64 bg-white dark:bg-slate-800 border-r border-slate-200 dark:border-slate-700 flex-shrink-0 no-print flex flex-col sticky top-0 h-screen">
-    <div class="px-5 py-4 border-b border-slate-200 dark:border-slate-700">
-      <div class="font-semibold text-accent-700 dark:text-accent-300 text-lg">TAPAT</div>
-      <div class="text-xs text-slate-500 dark:text-slate-400">Grade Consolidation System</div>
+  <!-- Phones/small tablets: the sidebar is an off-canvas drawer opened by the ☰ button in the top
+       bar (see initSideDrawer in app.js). From lg up it's the usual always-visible column. -->
+  <div id="side-backdrop" class="hidden fixed inset-0 z-40 bg-slate-900/40 lg:hidden no-print" aria-hidden="true"></div>
+  <aside id="side-drawer" class="w-64 bg-white dark:bg-slate-800 border-r border-slate-200 dark:border-slate-700 flex-shrink-0 no-print flex flex-col h-screen fixed inset-y-0 left-0 z-50 -translate-x-full transition-transform duration-200 lg:sticky lg:top-0 lg:translate-x-0 lg:transition-none">
+    <div class="px-5 py-4 border-b border-slate-200 dark:border-slate-700 flex items-start justify-between">
+      <div>
+        <div class="font-semibold text-accent-700 dark:text-accent-300 text-lg">TAPAT</div>
+        <div class="text-xs text-slate-500 dark:text-slate-400">Grade Consolidation System</div>
+      </div>
+      <button type="button" id="side-close" class="lg:hidden -mr-2 p-2 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700" aria-label="Close menu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" class="w-5 h-5"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
     </div>
     <nav id="side-nav" class="px-3 py-4 space-y-1 flex-1 overflow-y-auto">
       <?php
@@ -444,12 +452,20 @@ tailwind.config = {
     </div>
   </aside>
   <div class="flex-1 flex flex-col min-w-0">
-    <header class="flex items-center gap-4 px-8 py-3 bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 no-print">
-      <div class="relative flex-1 max-w-md">
+    <header class="sticky top-0 z-30 lg:static flex items-center gap-2 sm:gap-4 px-3 sm:px-6 lg:px-8 py-2.5 sm:py-3 bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 no-print">
+      <button type="button" id="side-open" class="lg:hidden p-2 -ml-1 rounded-lg text-slate-500 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700" aria-label="Open menu" aria-controls="side-drawer" aria-expanded="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" class="w-6 h-6"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <a href="<?= htmlspecialchars(url('/index.php')) ?>" id="mobile-brand" class="sm:hidden font-semibold text-accent-700 dark:text-accent-300">TAPAT</a>
+      <!-- On phones the search box is tucked behind an icon (search-toggle) to leave room. -->
+      <div id="page-search-wrap" class="hidden sm:block relative flex-1 max-w-md">
         <span class="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 dark:text-slate-500"><?= icon_svg('search', 'w-4 h-4') ?></span>
         <input type="text" id="page-search" placeholder="Search this page…" class="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 rounded-full focus:outline-none focus:ring-2 focus:ring-accent-500 focus:bg-white dark:focus:bg-slate-900">
       </div>
       <div class="flex items-center gap-3 ml-auto">
+        <button type="button" id="search-toggle" class="sm:hidden p-2 rounded-lg text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300" aria-label="Search this page">
+          <?= icon_svg('search', 'w-5 h-5') ?>
+        </button>
         <div class="relative">
           <button type="button" id="notif-bell-btn" aria-haspopup="true" aria-expanded="false"
             data-csrf="<?= htmlspecialchars(csrf_token()) ?>" data-mark-read-url="<?= htmlspecialchars(url('/mark_notifications_read.php')) ?>"
@@ -459,7 +475,7 @@ tailwind.config = {
             <span id="notif-badge" class="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 flex items-center justify-center rounded-full bg-rose-500 text-white text-[10px] font-semibold"><?= $notifCount > 9 ? '9+' : $notifCount ?></span>
             <?php endif; ?>
           </button>
-          <div id="notif-panel" class="hidden absolute right-0 top-full mt-2 w-80 max-h-96 overflow-y-auto bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl shadow-lg z-50">
+          <div id="notif-panel" class="hidden fixed left-3 right-3 top-14 sm:absolute sm:left-auto sm:right-0 sm:top-full sm:w-80 mt-2 max-h-[70vh] sm:max-h-96 overflow-y-auto bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl shadow-lg z-50">
             <div class="px-4 py-3 border-b border-slate-100 dark:border-slate-700 text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">Notifications</div>
             <?php
               $notifColors = [
@@ -497,10 +513,10 @@ tailwind.config = {
         </div>
       </div>
     </header>
-    <main class="flex-1 p-8 relative overflow-hidden">
+    <main class="flex-1 p-4 sm:p-6 lg:p-8 relative overflow-hidden">
       <div class="deco-blob" aria-hidden="true"></div>
       <div class="relative">
-        <h1 class="text-2xl font-semibold text-slate-800 dark:text-slate-100"><?= htmlspecialchars($title) ?></h1>
+        <h1 class="text-xl sm:text-2xl font-semibold text-slate-800 dark:text-slate-100"><?= htmlspecialchars($title) ?></h1>
         <?php if ($subtitle): ?><p class="text-sm text-slate-500 dark:text-slate-400 mt-1 mb-6"><?= htmlspecialchars($subtitle) ?></p><?php else: ?><div class="mb-6"></div><?php endif; ?>
 <?php else: ?>
   <main class="flex-1">

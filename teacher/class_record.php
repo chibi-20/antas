@@ -171,16 +171,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // other valid cell in the same submission still saves; only the out-of-range ones are
         // held back and reported.
         $rejected = [];
+        // Only this assignment's own items and its own roster may be written — checked before
+        // anything else, blanks included, so a crafted POST can't clear another class's scores.
+        $rosterIds = array_flip(array_map('intval', array_column($students, 'id')));
         foreach ($scores as $itemId => $byStudent) {
             $itemId = (int) $itemId;
             $info = $itemInfo[$itemId] ?? null;
+            if (!$info || !is_array($byStudent)) {
+                continue;
+            }
             foreach ($byStudent as $studentId => $rawValue) {
+                if (!isset($rosterIds[(int) $studentId])) {
+                    continue;
+                }
                 $rawValue = trim((string) $rawValue);
                 if ($rawValue === '') {
                     $upsert->execute([(int) $studentId, $itemId, null]);
-                    continue;
-                }
-                if (!$info) {
                     continue;
                 }
                 // Whole numbers only — the input's step="1" already nudges this, but that's
@@ -289,7 +295,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             flash_set('success', 'Scores saved.');
         }
     }
-    redirect("/teacher/class_record.php?sst_id=$sstId&term=$term");
+    // Quick entry (phones) posts the same save_scores action for one item and comes back to it.
+    $quickItem = (int) ($_POST['quick_item'] ?? 0);
+    redirect("/teacher/class_record.php?sst_id=$sstId&term=$term" . ($quickItem > 0 ? "&view=quick&item=$quickItem" : ''));
 }
 
 // Auto-template the standard 5 Written Work / 3 Performance Task / 3 Examination (Summative
@@ -461,17 +469,29 @@ $yearStmt = $pdo->prepare('SELECT year_label FROM school_years WHERE id = ?');
 $yearStmt->execute([$assignment['school_year_id']]);
 $yearLabel = $yearStmt->fetchColumn() ?: '';
 
+$quickView = ($_GET['view'] ?? '') === 'quick';
+$viewUrl = fn(bool $quick, array $extra = []): string => url('/teacher/class_record.php') . '?' . http_build_query(['sst_id' => $sstId, 'term' => $term] + ($quick ? ['view' => 'quick'] : []) + $extra);
+
 render_header($assignment['grade_level'] . ' - ' . $assignment['section_name'] . ' · ' . $assignment['subject_name']);
 ?>
-<div class="flex items-center justify-between mb-6">
+<div class="flex flex-wrap items-center justify-between gap-3 mb-6">
   <div class="flex items-center gap-3">
     <span class="text-sm text-slate-500 dark:text-slate-400">Term <?= $term ?></span>
     <?= status_badge($submission['status'] ?? 'not_started') ?>
   </div>
-  <div class="flex items-center gap-3">
+  <div class="flex flex-wrap items-center gap-2 sm:gap-3">
+    <?php if ($items && $students): ?>
+    <div class="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-sm" role="tablist" aria-label="Class record view">
+      <a href="<?= h($viewUrl(false)) ?>" class="px-3 py-1.5 <?= $quickView ? 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700' : 'bg-accent-600 text-white' ?>" <?= $quickView ? '' : 'aria-current="page"' ?>>Full record</a>
+      <a href="<?= h($viewUrl(true)) ?>" class="px-3 py-1.5 <?= $quickView ? 'bg-accent-600 text-white' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700' ?>" <?= $quickView ? 'aria-current="page"' : '' ?>>Quick entry</a>
+    </div>
+    <?php endif; ?>
+    <?php if (!$quickView): ?>
     <button id="download-pdf" type="button" class="px-3 py-1.5 rounded-lg text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 flex items-center gap-1.5"><?= icon_svg('download', 'w-4 h-4') ?> Download PDF</button>
+    <?php endif; ?>
     <form method="get" class="flex gap-1">
       <input type="hidden" name="sst_id" value="<?= $sstId ?>">
+      <?php if ($quickView): ?><input type="hidden" name="view" value="quick"><?php endif; ?>
       <?php for ($t = 1; $t <= 3; $t++): ?>
         <button type="submit" name="term" value="<?= $t ?>" class="px-3 py-1.5 rounded-lg text-sm <?= $t === $term ? 'bg-accent-600 text-white' : 'bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700' ?>">Term <?= $t ?></button>
       <?php endfor; ?>
@@ -534,6 +554,174 @@ render_header($assignment['grade_level'] . ' - ' . $assignment['section_name'] .
     </div>
   <?php endif; ?>
 <?php endif; ?>
+
+<?php if ($quickView && $items && $students):
+    // ---- Quick entry: one assessment at a time, one big number box per student. Built for
+    // phones, works anywhere. Posts the normal save_scores action with only this item's
+    // scores, so every other item is left exactly as it was (the handler only writes cells
+    // that are actually posted).
+    $componentLabels = ['WW' => 'Written Work', 'PT' => 'Performance Task', 'EX' => 'Examinations'];
+    $orderedItems = array_merge($itemsByType['WW'], $itemsByType['PT'], $itemsByType['EX']);
+    $itemLabel = fn(array $it): string => $it['item_name'] . ($it['domain'] ? ' · ' . ucfirst($it['domain']) : '');
+    $missingFor = function (array $it) use ($students, $scoreLookup): int {
+        $n = 0;
+        foreach ($students as $st) {
+            if (($scoreLookup[$it['id']][$st['id']] ?? null) === null) {
+                $n++;
+            }
+        }
+        return $n;
+    };
+    $wantedItem = (int) ($_GET['item'] ?? 0);
+    $qIndex = null;
+    foreach ($orderedItems as $i => $it) {
+        if ((int) $it['id'] === $wantedItem) {
+            $qIndex = $i;
+        }
+    }
+    if ($qIndex === null) {
+        // Default: the first item that a few students already have but others are still
+        // missing (most likely the one being checked right now), else the first empty one.
+        foreach ($orderedItems as $i => $it) {
+            $m = $missingFor($it);
+            if ($m > 0 && $m < count($students)) { $qIndex = $i; break; }
+        }
+        if ($qIndex === null) {
+            foreach ($orderedItems as $i => $it) {
+                if ($missingFor($it) > 0) { $qIndex = $i; break; }
+            }
+        }
+        $qIndex ??= 0;
+    }
+    $qItem = $orderedItems[$qIndex];
+    $qHighest = (float) $qItem['highest_possible_score'];
+    $qPrev = $orderedItems[$qIndex - 1] ?? null;
+    $qNext = $orderedItems[$qIndex + 1] ?? null;
+    $qEntered = count($students) - $missingFor($qItem);
+    $fmtScore = fn($v) => $v === null ? '' : rtrim(rtrim(number_format((float) $v, 2, '.', ''), '0'), '.');
+?>
+<?php if (!$editable): ?>
+<p class="mb-4 text-sm text-slate-500 dark:text-slate-400">View only — this term can no longer be edited.</p>
+<?php endif; ?>
+<div class="max-w-xl">
+  <form method="get" class="mb-3" id="quick-item-picker">
+    <input type="hidden" name="sst_id" value="<?= $sstId ?>">
+    <input type="hidden" name="term" value="<?= $term ?>">
+    <input type="hidden" name="view" value="quick">
+    <label for="quick-item-select" class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Assessment</label>
+    <select id="quick-item-select" name="item" class="w-full px-3 py-2.5 text-base border border-slate-300 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100 rounded-lg">
+      <?php foreach (['WW', 'PT', 'EX'] as $type): if (!$itemsByType[$type]) continue; ?>
+      <optgroup label="<?= h($componentLabels[$type]) ?>">
+        <?php foreach ($itemsByType[$type] as $it): $m = $missingFor($it); ?>
+        <option value="<?= (int) $it['id'] ?>" <?= (int) $it['id'] === (int) $qItem['id'] ? 'selected' : '' ?>><?= h($itemLabel($it)) ?> · HPS <?= h($fmtScore($it['highest_possible_score'])) ?><?= $m === 0 ? ' ✓' : ' — ' . $m . ' missing' ?></option>
+        <?php endforeach; ?>
+      </optgroup>
+      <?php endforeach; ?>
+    </select>
+    <noscript><button type="submit" class="mt-2 px-3 py-1.5 rounded-lg text-sm bg-accent-600 text-white">Open</button></noscript>
+  </form>
+
+  <div class="flex items-center justify-between gap-2 mb-3">
+    <?php if ($qPrev): ?><a href="<?= h($viewUrl(true, ['item' => $qPrev['id']])) ?>" class="quick-nav px-3 py-2 rounded-lg text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">‹ <?= h($qPrev['item_name']) ?></a><?php else: ?><span></span><?php endif; ?>
+    <div class="text-center">
+      <div class="text-xs text-slate-500 dark:text-slate-400"><?= h($componentLabels[$qItem['component_type']]) ?><?= $qItem['domain'] ? ' · ' . h(ucfirst($qItem['domain'])) : '' ?></div>
+      <div class="font-semibold text-slate-800 dark:text-slate-100"><?= h($qItem['item_name']) ?> <span class="font-normal text-slate-500 dark:text-slate-400">/ <?= h($fmtScore($qHighest)) ?></span></div>
+    </div>
+    <?php if ($qNext): ?><a href="<?= h($viewUrl(true, ['item' => $qNext['id']])) ?>" class="quick-nav px-3 py-2 rounded-lg text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"><?= h($qNext['item_name']) ?> ›</a><?php else: ?><span></span><?php endif; ?>
+  </div>
+
+  <form method="post" id="quick-entry-form" data-highest="<?= h((string) $qHighest) ?>">
+    <?= csrf_field() ?>
+    <input type="hidden" name="action" value="save_scores">
+    <input type="hidden" name="sst_id" value="<?= $sstId ?>">
+    <input type="hidden" name="term" value="<?= $term ?>">
+    <input type="hidden" name="quick_item" value="<?= (int) $qItem['id'] ?>">
+    <div class="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl shadow-sm overflow-hidden">
+      <?php $lastSex = null; foreach ($students as $i => $st):
+          $val = $scoreLookup[$qItem['id']][$st['id']] ?? null; ?>
+        <?php if ($st['sex'] !== $lastSex): $lastSex = $st['sex']; ?>
+        <div class="px-4 py-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-900/60 border-b border-slate-100 dark:border-slate-700"><?= $st['sex'] === 'M' ? 'Male' : 'Female' ?></div>
+        <?php endif; ?>
+        <label class="flex items-center gap-3 px-4 py-2 border-b border-slate-100 dark:border-slate-700 last:border-0">
+          <span class="flex-1 min-w-0 text-sm text-slate-700 dark:text-slate-200 truncate"><?= h($st['full_name']) ?></span>
+          <input type="number" inputmode="numeric" pattern="[0-9]*" min="0" max="<?= h((string) $qHighest) ?>" step="1"
+            name="scores[<?= (int) $qItem['id'] ?>][<?= (int) $st['id'] ?>]" value="<?= h($fmtScore($val)) ?>"
+            class="quick-score w-20 px-2 py-2 text-base text-center tabular-nums border border-slate-300 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100 rounded-lg focus:outline-none focus:ring-2 focus:ring-accent-500"
+            enterkeyhint="<?= $i === count($students) - 1 ? 'done' : 'next' ?>" <?= $editable ? '' : 'disabled' ?>>
+        </label>
+      <?php endforeach; ?>
+    </div>
+    <?php if ($editable): ?>
+    <div class="sticky bottom-0 -mx-4 sm:mx-0 mt-3 px-4 sm:px-0 py-3 bg-slate-50/95 dark:bg-slate-900/95 backdrop-blur flex items-center gap-3">
+      <span id="quick-status" class="flex-1 text-xs text-slate-500 dark:text-slate-400"><span id="quick-count"><?= $qEntered ?></span> of <?= count($students) ?> entered</span>
+      <button type="submit" class="bg-accent-600 hover:bg-accent-700 text-white font-medium px-5 py-2.5 rounded-lg text-sm">Save <?= h($qItem['item_name']) ?></button>
+    </div>
+    <p class="text-[11px] text-slate-400 dark:text-slate-500 mt-1">Saves only this assessment. To rename items, change highest scores, give reasons for failing grades or submit for review, use Full record.</p>
+    <?php endif; ?>
+  </form>
+</div>
+<script>
+(function () {
+  var form = document.getElementById('quick-entry-form');
+  if (!form) return;
+  var max = parseFloat(form.dataset.highest);
+  var inputs = Array.prototype.slice.call(form.querySelectorAll('.quick-score'));
+  var dirty = false;
+  function check(input) {
+    var v = input.value.trim();
+    var bad = v !== '' && (isNaN(+v) || +v < 0 || +v > max);
+    input.classList.toggle('border-rose-500', bad);
+    input.classList.toggle('bg-rose-50', bad);
+    input.setAttribute('aria-invalid', bad ? 'true' : 'false');
+    return bad;
+  }
+  function update() {
+    var filled = 0, bad = 0;
+    inputs.forEach(function (i) { if (i.value.trim() !== '') filled++; if (check(i)) bad++; });
+    var count = document.getElementById('quick-count');
+    if (count) count.textContent = filled;
+    var status = document.getElementById('quick-status');
+    if (status) status.classList.toggle('text-rose-600', bad > 0);
+    return bad;
+  }
+  inputs.forEach(function (input, idx) {
+    input.addEventListener('input', function () { dirty = true; update(); });
+    // Enter / the keypad's "Next" jumps to the next student instead of submitting.
+    input.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      var next = inputs[idx + 1];
+      if (next) { next.focus(); next.select(); } else { input.blur(); }
+    });
+  });
+  form.addEventListener('submit', function (e) {
+    if (update() > 0) {
+      e.preventDefault();
+      alert('Some scores are above the highest possible score (' + max + ') or below 0. Fix the red boxes first.');
+      return;
+    }
+    dirty = false;
+  });
+  window.addEventListener('beforeunload', function (e) { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+  var select = document.getElementById('quick-item-select');
+  select.addEventListener('change', function () {
+    if (dirty && !confirm('You have unsaved scores for this assessment. Leave without saving?')) {
+      select.value = '<?= (int) $qItem['id'] ?>';
+      return;
+    }
+    dirty = false;
+    select.form.submit();
+  });
+  document.querySelectorAll('.quick-nav').forEach(function (a) {
+    a.addEventListener('click', function (e) {
+      if (dirty && !confirm('You have unsaved scores for this assessment. Leave without saving?')) { e.preventDefault(); return; }
+      dirty = false;
+    });
+  });
+  update();
+})();
+</script>
+<?php render_footer(); exit; endif; ?>
 
 <?php if ($editable): ?>
 <div id="paste-tip-banner" class="mb-4 px-4 py-3 rounded-lg text-sm bg-sky-50 dark:bg-sky-900/30 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 flex items-start gap-3 hidden">

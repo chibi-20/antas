@@ -149,8 +149,8 @@ render_header('Sections');
   </form>
 </div>
 
-<div class="flex items-center justify-between mb-4">
-  <form method="get" class="flex items-center gap-2 text-sm">
+<div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+  <form method="get" class="flex items-center gap-2 text-sm min-w-0 max-w-full">
     <label class="text-slate-500 dark:text-slate-400">School year:</label>
     <select name="school_year_id" onchange="this.form.submit()" class="px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg">
       <?= select_options($schoolYears, 'id', 'year_label', $filterYearId) ?>

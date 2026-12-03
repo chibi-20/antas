@@ -187,3 +187,11 @@ html.dark .js-just-pasted {
 .nav-group > summary::-webkit-details-marker { display: none; }
 .nav-group > summary::marker { content: ''; }
 .nav-group[open] .nav-chevron { transform: rotate(90deg); }
+
+/* Wide tables on small screens scroll sideways in their own box (initAutoScrollTables in app.js). */
+.auto-scroll-x { overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%; }
+@media print { .auto-scroll-x { overflow: visible !important; } }
+/* Card Slips preview (adviser/card_slips.php): scrolls sideways on narrow screens. */
+.slip-preview { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.slip-preview.capturing { overflow: visible; }
+@media print { .slip-preview { overflow: visible !important; } }

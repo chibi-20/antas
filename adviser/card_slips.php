@@ -137,8 +137,8 @@ $pages2 = array_chunk($data['students'], 2);
 
 render_header($section['grade_level'] . ' - ' . $section['section_name'] . ' · Card Slips');
 ?>
-<div class="flex items-center justify-between mb-6 no-print">
-  <div class="flex items-center gap-4">
+<div class="flex flex-wrap items-center justify-between gap-3 mb-6 no-print">
+  <div class="flex flex-wrap items-center gap-2 sm:gap-4">
     <form method="get" class="flex gap-1">
       <input type="hidden" name="section_id" value="<?= $sectionId ?>">
       <input type="hidden" name="mode" value="<?= h($mode) ?>">
@@ -161,6 +161,9 @@ render_header($section['grade_level'] . ' - ' . $section['section_name'] . ' · 
 
 <?php // Mode switching reloads the page (same GET-and-reload pattern as the Term buttons), so
 // only the active mode's markup is ever built or sent to the browser — never both at once. ?>
+<?php // On a phone the paper-sized slips scroll sideways inside this box instead of being cut off;
+// it never clips in print or while the PDF is being captured (.slip-preview in app.css). ?>
+<div id="slip-preview" class="slip-preview">
 <?php if ($mode === '4up'): ?>
 <?php foreach ($pages4 as $page): ?>
 <div class="print-page">
@@ -188,6 +191,7 @@ render_header($section['grade_level'] . ' - ' . $section['section_name'] . ' · 
 </div>
 <?php endforeach; ?>
 <?php endif; ?>
+</div>
 
 <?php if (!$data['students']): ?>
 <p class="text-slate-400 dark:text-slate-500 text-sm no-print">No students in this section yet.</p>
@@ -210,6 +214,7 @@ render_header($section['grade_level'] . ' - ' . $section['section_name'] . ' · 
       // it onto its own PDF page — no server-side PDF library needed. Only the active mode's
       // markup is ever in the DOM (see the PHP above), so no scoping is needed here.
       var pages = document.querySelectorAll('.print-page, .print-page-2up');
+      document.getElementById('slip-preview')?.classList.add('capturing');
       var pdf = new window.jspdf.jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' });
       for (var i = 0; i < pages.length; i++) {
         var canvas = await html2canvas(pages[i], { scale: 2, backgroundColor: '#ffffff' });
@@ -225,6 +230,7 @@ render_header($section['grade_level'] . ' - ' . $section['section_name'] . ' · 
     } catch (err) {
       alert('Could not generate the PDF: ' + err.message);
     } finally {
+      document.getElementById('slip-preview')?.classList.remove('capturing');
       btn.disabled = false;
       btn.innerHTML = originalLabel;
     }

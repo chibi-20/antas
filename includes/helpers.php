@@ -293,7 +293,7 @@ function ht_tab_nav(string $active): string
         'at_risk' => ['At Risk', 'headteacher/at_risk.php'],
         'edit_history' => ['Edit History', 'headteacher/edit_history.php'],
     ];
-    $html = '<div class="flex gap-1 mb-6 border-b border-slate-200">';
+    $html = '<div class="flex gap-1 mb-6 border-b border-slate-200 overflow-x-auto whitespace-nowrap">';
     foreach ($tabs as $key => [$label, $path]) {
         $isActive = $key === $active;
         $classes = $isActive

@@ -16,6 +16,70 @@ document.getElementById('theme-toggle')?.addEventListener('click', function () {
   } catch (e) {}
 });
 
+// Mobile sidebar drawer (includes/layout.php). Below the lg breakpoint the sidebar sits off-screen
+// and slides in from the ☰ button; a backdrop tap, the ✕ button, Escape or picking a link closes
+// it. From lg up the CSS classes keep it permanently visible and none of this has any effect.
+(function initSideDrawer() {
+  var drawer = document.getElementById('side-drawer');
+  var backdrop = document.getElementById('side-backdrop');
+  var openBtn = document.getElementById('side-open');
+  if (!drawer || !backdrop || !openBtn) return;
+  function setOpen(open) {
+    drawer.classList.toggle('-translate-x-full', !open);
+    backdrop.classList.toggle('hidden', !open);
+    openBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    document.body.classList.toggle('overflow-hidden', open);
+  }
+  openBtn.addEventListener('click', function () { setOpen(true); });
+  backdrop.addEventListener('click', function () { setOpen(false); });
+  document.getElementById('side-close')?.addEventListener('click', function () { setOpen(false); });
+  drawer.querySelectorAll('a').forEach(function (a) { a.addEventListener('click', function () { setOpen(false); }); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') setOpen(false); });
+  // Rotating a tablet past lg while the drawer is open shouldn't leave the page scroll-locked.
+  window.matchMedia('(min-width: 1024px)').addEventListener('change', function (mq) { if (mq.matches) setOpen(false); });
+})();
+
+// Phones: the top-bar search box is hidden behind an icon; tapping it reveals and focuses it.
+(function initMobileSearch() {
+  var btn = document.getElementById('search-toggle');
+  var wrap = document.getElementById('page-search-wrap');
+  if (!btn || !wrap) return;
+  btn.addEventListener('click', function () {
+    var show = wrap.classList.contains('hidden');
+    wrap.classList.toggle('hidden', !show);
+    document.getElementById('mobile-brand')?.classList.toggle('hidden', show);
+    if (show) wrap.querySelector('input')?.focus();
+  });
+})();
+
+// Any table wider than the box it sits in gets wrapped in its own horizontal scroller, so on a
+// phone the table scrolls sideways instead of being clipped (main is overflow-hidden) or
+// stretching the page. Tables already inside a scrolling container are left alone, as are print
+// layouts (.print-area / card slips), and the wrapper never scrolls in print (app.css).
+(function initAutoScrollTables() {
+  function scrollsX(el) {
+    var o = getComputedStyle(el).overflowX;
+    return o === 'auto' || o === 'scroll';
+  }
+  function wrapWide() {
+    document.querySelectorAll('main table').forEach(function (table) {
+      if (table.closest('.auto-scroll-x, .print-page, .print-page-2up, .print-area, .print-only, .slip, [data-no-autoscroll]')) return;
+      for (var el = table.parentElement; el && el.tagName !== 'MAIN'; el = el.parentElement) {
+        if (scrollsX(el)) return;
+      }
+      var parent = table.parentElement;
+      if (table.scrollWidth <= parent.clientWidth + 1) return;
+      var wrap = document.createElement('div');
+      wrap.className = 'auto-scroll-x';
+      parent.insertBefore(wrap, table);
+      wrap.appendChild(table);
+    });
+  }
+  wrapWide();
+  var t;
+  window.addEventListener('resize', function () { clearTimeout(t); t = setTimeout(wrapWide, 150); });
+})();
+
 // Notification bell dropdown (button + panel live in includes/layout.php's top bar, on every
 // page). Toggles on click, closes on an outside click or Escape — no page-specific init call
 // needed since app.js itself loads at the end of <body>, after these elements already exist.

@@ -150,7 +150,7 @@ render_header('Reporting', 'School-wide reports from published grades · ' . $ye
 
 <div class="mb-8 rounded-xl border <?= $snapshot ? 'border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40' : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800' ?> p-4 shadow-sm">
   <div class="flex flex-wrap items-start gap-4 justify-between">
-    <div class="min-w-0 flex-1">
+    <div class="min-w-[15rem] flex-1">
       <?php if ($snapshot): ?>
         <div class="flex items-center gap-2 font-semibold text-indigo-800 dark:text-indigo-200 text-sm">
           <?= icon_svg('lock', 'w-4 h-4') ?> Frozen report · <?= h($fmtWhen($snapshot['created_at'])) ?>
