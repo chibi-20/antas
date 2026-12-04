@@ -180,6 +180,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $id = (int) $_POST['id'];
         $pdo->prepare('UPDATE claim_eligibility SET is_active = NOT is_active WHERE id = ?')->execute([$id]);
         flash_set('success', 'Status updated.');
+    } elseif ($action === 'keep_term') {
+        // "Keep one term only" — see sst_keep_single_term(). Requires the typed confirmation
+        // so a stray click can never wipe a term's class record.
+        $id = (int) ($_POST['id'] ?? 0);
+        $keep = (int) ($_POST['keep'] ?? 0);
+        if (strtoupper(trim((string) ($_POST['confirm_word'] ?? ''))) !== 'RELEASE') {
+            flash_set('error', 'Type RELEASE in the box to confirm.');
+            redirect('/admin/assignments.php?keep_term=' . $id . '&keep=' . $keep);
+        }
+        $res = sst_keep_single_term($pdo, $id, $keep, true);
+        if (!$res['ok']) {
+            flash_set('error', $res['error']);
+            redirect('/admin/assignments.php?keep_term=' . $id . '&keep=' . $keep);
+        }
+        $released = implode(' and ', array_map(fn($t) => "Term $t", array_diff([1, 2, 3], [$keep])));
+        flash_set('success', "Done — this assignment now covers Term $keep only. Its students are unclaimed for $released, so the right teacher can now claim them.");
+        $tid = (int) $pdo->query('SELECT teacher_id FROM section_subject_teachers WHERE id = ' . $id)->fetchColumn();
+        redirect('/admin/assignments.php?teacher_id=' . $tid);
     }
     redirect('/admin/assignments.php');
 }
@@ -239,8 +257,9 @@ if ($editing && $editing['sex_scope'] === 'MIX') {
     $editingMixRoster = $rosterStmt->fetchAll();
     $siblingRowsStmt = $pdo->prepare('SELECT sst.id, sst.term_scope, sst.sex_scope, sst.teacher_id, u.full_name AS teacher_name
         FROM section_subject_teachers sst JOIN users u ON u.id = sst.teacher_id
-        WHERE sst.section_id = ? AND sst.subject_id = ? AND sst.school_year_id = ? AND sst.is_active = 1 AND sst.term_scope = ? AND sst.id != ?');
-    $siblingRowsStmt->execute([$editing['section_id'], $editing['subject_id'], $editing['school_year_id'], $editing['term_scope'], $editing['id']]);
+        WHERE sst.section_id = ? AND sst.subject_id = ? AND sst.school_year_id = ? AND sst.is_active = 1 AND sst.id != ?
+          AND (? = 0 OR sst.term_scope = 0 OR sst.term_scope = ?)');
+    $siblingRowsStmt->execute([$editing['section_id'], $editing['subject_id'], $editing['school_year_id'], $editing['id'], $editing['term_scope'], $editing['term_scope']]);
     $bucket = term_bucket_availability($pdo, (int) $editing['section_id'], $siblingRowsStmt->fetchAll(), $editingMixRoster);
     $editingMixCoveredBy = $bucket['covered_by'];
     $claimsStmt = $pdo->prepare('SELECT student_id FROM sst_student_claims WHERE section_subject_teacher_id = ?');
@@ -262,8 +281,10 @@ if (!$editing && isset($_GET['pv_section_id'], $_GET['pv_subject_id'], $_GET['pv
         $rosterStmt->execute([$pvSectionId]);
         $pvRoster = $rosterStmt->fetchAll();
         $pvRowsStmt = $pdo->prepare('SELECT id, term_scope, sex_scope, teacher_id, (SELECT full_name FROM users WHERE id = teacher_id) AS teacher_name
-            FROM section_subject_teachers WHERE section_id = ? AND subject_id = ? AND school_year_id = ? AND is_active = 1 AND term_scope = ?');
-        $pvRowsStmt->execute([$pvSectionId, $pvSubjectId, $pvSchoolYearId, $pvTermScope]);
+            FROM section_subject_teachers WHERE section_id = ? AND subject_id = ? AND school_year_id = ? AND is_active = 1
+              AND (? = 0 OR term_scope = 0 OR term_scope = ?)');
+        // Any row sharing a term with the new one (a whole-year row shares every term).
+        $pvRowsStmt->execute([$pvSectionId, $pvSubjectId, $pvSchoolYearId, $pvTermScope, $pvTermScope]);
         $mixPreview = [
             'section_id' => $pvSectionId, 'subject_id' => $pvSubjectId, 'school_year_id' => $pvSchoolYearId,
             'teacher_id' => $pvTeacherId, 'term_scope' => $pvTermScope,
@@ -314,6 +335,25 @@ foreach ($eligibility as $e) {
 }
 usort($teacherSummaries, fn($a, $b) => strcmp($a['teacher_name'], $b['teacher_name']));
 
+// "Keep one term only" preview (admin-only fix for a teacher who claimed All Terms by mistake).
+$keepTerm = null;
+if (isset($_GET['keep_term'])) {
+    $kt = $pdo->prepare('SELECT sst.*, gl.name AS grade_level, sec.section_name, sub.subject_name, u.full_name AS teacher_name, sy.year_label,
+            (SELECT COUNT(*) FROM sst_student_claims ssc WHERE ssc.section_subject_teacher_id = sst.id) AS mix_claim_count
+        FROM section_subject_teachers sst
+        JOIN sections sec ON sec.id = sst.section_id
+        JOIN grade_levels gl ON gl.id = sec.grade_level_id
+        JOIN subjects sub ON sub.id = sst.subject_id
+        JOIN users u ON u.id = sst.teacher_id
+        JOIN school_years sy ON sy.id = sst.school_year_id
+        WHERE sst.id = ?');
+    $kt->execute([(int) $_GET['keep_term']]);
+    if ($row = $kt->fetch()) {
+        $keep = (int) ($_GET['keep'] ?? 0);
+        $keepTerm = ['row' => $row, 'keep' => $keep, 'check' => $keep ? sst_keep_single_term($pdo, (int) $row['id'], $keep, false) : null];
+    }
+}
+
 $viewTeacherId = (int) ($_GET['teacher_id'] ?? 0);
 $viewTeacherAssignments = $viewTeacherId ? array_values(array_filter($assignments, fn($a) => (int) $a['teacher_id'] === $viewTeacherId)) : [];
 $viewTeacherEligibility = $viewTeacherId ? array_values(array_filter($eligibility, fn($e) => (int) $e['teacher_id'] === $viewTeacherId)) : [];
@@ -329,6 +369,64 @@ if ($viewTeacherId) {
 
 render_header('Subject Assignments');
 ?>
+<?php if ($keepTerm): $kr = $keepTerm['row']; $kc = $keepTerm['check']; ?>
+<div id="keep-term" class="bg-white dark:bg-slate-800 border-2 border-amber-300 dark:border-amber-600 rounded-xl shadow-sm p-6 mb-6 max-w-2xl">
+  <h2 class="font-semibold text-lg mb-1">Keep one term only</h2>
+  <p class="text-sm text-slate-600 dark:text-slate-300 mb-4">
+    <strong><?= h($kr['teacher_name']) ?></strong> — <?= h($kr['subject_name']) ?>, <?= h($kr['grade_level'] . ' - ' . $kr['section_name']) ?> (<?= h($kr['year_label']) ?>),
+    <?= $kr['sex_scope'] === 'MIX' ? 'Mix (' . (int) $kr['mix_claim_count'] . ' students)' : h(['ALL' => 'All Students', 'M' => 'Male Only', 'F' => 'Female Only'][$kr['sex_scope']] ?? $kr['sex_scope']) ?>.
+    Use this when the teacher picked <em>All Terms</em> but really teaches only one term. The term you keep stays exactly as it is; the other two terms are released so their students show as unclaimed.
+  </p>
+  <?php if ((int) $kr['term_scope'] !== 0 || !(int) $kr['is_active']): ?>
+    <p class="text-sm text-slate-500">This assignment already covers a single term (or is inactive) — nothing to do.</p>
+  <?php else: ?>
+  <form method="get" class="flex flex-wrap items-end gap-3 mb-4">
+    <input type="hidden" name="keep_term" value="<?= (int) $kr['id'] ?>">
+    <label class="text-sm">Term to keep
+      <select name="keep" class="block mt-1 px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg" onchange="this.form.submit()">
+        <option value="0">— choose —</option>
+        <?php for ($t = 1; $t <= 3; $t++): ?><option value="<?= $t ?>" <?= $keepTerm['keep'] === $t ? 'selected' : '' ?>>Term <?= $t ?></option><?php endfor; ?>
+      </select>
+    </label>
+    <noscript><button class="px-4 py-2 bg-slate-200 rounded-lg text-sm">Preview</button></noscript>
+  </form>
+  <?php if ($kc): ?>
+  <table class="w-full text-sm mb-4 border border-slate-200 dark:border-slate-700">
+    <thead class="bg-slate-50 dark:bg-slate-900 text-xs uppercase text-slate-500"><tr><th class="text-left px-3 py-2">Term</th><th class="text-left px-3 py-2">Status</th><th class="text-right px-3 py-2">Columns</th><th class="text-right px-3 py-2">Scores</th><th class="text-left px-3 py-2">What happens</th></tr></thead>
+    <tbody class="divide-y divide-slate-100 dark:divide-slate-700">
+    <?php foreach ($kc['terms'] as $t => $info): $isKeep = $t === $keepTerm['keep']; ?>
+      <tr class="<?= $isKeep ? 'bg-emerald-50 dark:bg-emerald-900/20' : '' ?>">
+        <td class="px-3 py-2 font-medium">Term <?= $t ?></td>
+        <td class="px-3 py-2"><?= h(STATUS_LABELS[$info['status']] ?? $info['status']) ?></td>
+        <td class="px-3 py-2 text-right"><?= $info['items'] ?></td>
+        <td class="px-3 py-2 text-right"><?= $info['scores'] ?></td>
+        <td class="px-3 py-2"><?= $isKeep ? '<span class="text-emerald-700 dark:text-emerald-400">Kept — untouched</span>' : ($info['items'] || $info['scores'] ? '<span class="text-red-600 dark:text-red-400">Released — columns &amp; scores deleted</span>' : 'Released') ?></td>
+      </tr>
+    <?php endforeach; ?>
+    </tbody>
+  </table>
+  <?php if ($kc['keep_empty']): ?>
+    <p class="text-sm text-amber-700 dark:text-amber-400 mb-3">⚠ Term <?= $keepTerm['keep'] ?> has no scores yet. Make sure this is the right term to keep.</p>
+  <?php endif; ?>
+  <?php if (!$kc['ok']): ?>
+    <p class="text-sm text-red-600 dark:text-red-400"><?= h($kc['error']) ?></p>
+  <?php else: ?>
+  <form method="post" onsubmit="return confirm('Release the other terms? Their columns and scores will be permanently deleted.');" class="flex flex-wrap items-end gap-3">
+    <?= csrf_field() ?>
+    <input type="hidden" name="action" value="keep_term">
+    <input type="hidden" name="id" value="<?= (int) $kr['id'] ?>">
+    <input type="hidden" name="keep" value="<?= $keepTerm['keep'] ?>">
+    <label class="text-sm">Type <strong>RELEASE</strong> to confirm
+      <input type="text" name="confirm_word" autocomplete="off" class="block mt-1 px-3 py-2 border border-slate-300 dark:border-slate-600 rounded-lg">
+    </label>
+    <button type="submit" class="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg text-sm font-medium">Keep Term <?= $keepTerm['keep'] ?> only</button>
+  </form>
+  <?php endif; ?>
+  <?php endif; ?>
+  <?php endif; ?>
+  <a href="<?= h(url('/admin/assignments.php?teacher_id=' . (int) $kr['teacher_id'])) ?>" class="inline-block mt-4 text-sm text-slate-500 hover:underline">Cancel</a>
+</div>
+<?php endif; ?>
 <a href="<?= h(url('/admin/bulk_assign.php')) ?>" class="flex items-center justify-between gap-4 bg-accent-600 hover:bg-accent-700 text-white rounded-xl shadow-sm p-6 mb-6 transition-colors">
   <div>
     <div class="font-semibold text-lg mb-1">Bulk Assign</div>
@@ -600,6 +698,9 @@ window.addEventListener('DOMContentLoaded', function () {
         <td class="px-4 py-3"><?= $a['is_active'] ? '<span class="text-emerald-600 dark:text-emerald-400">Active</span>' : '<span class="text-slate-400 dark:text-slate-500">Inactive</span>' ?></td>
         <td class="px-4 py-3 text-right space-x-2">
           <a href="<?= h(url('/admin/assignments.php?edit=' . $a['id'])) ?>" class="text-accent-600 dark:text-accent-400 hover:underline">Edit</a>
+          <?php if ((int) $a['term_scope'] === 0 && $a['is_active']): ?>
+          <a href="<?= h(url('/admin/assignments.php?keep_term=' . $a['id'])) ?>#keep-term" class="text-amber-600 dark:text-amber-400 hover:underline">Keep one term…</a>
+          <?php endif; ?>
           <form method="post" class="inline">
             <?= csrf_field() ?>
             <input type="hidden" name="action" value="toggle_active">

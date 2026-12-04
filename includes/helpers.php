@@ -677,9 +677,13 @@ function resolve_covered_student_ids(PDO $pdo, int $sectionId, string $sexScope,
 /**
  * Checks whether inserting/updating a section_subject_teachers row with the given
  * (term_scope, sex_scope[, explicit student picks for MIX]) would violate the TLE scoping
- * business rule: active rows for a (section, subject, school year) must be either one
- * term_scope=0 row or 1-3 rows with distinct specific term_scope values, and within a shared
- * term no two rows may cover the same actual student. Resolves both sides to real student-ID
+ * business rule: in any one term, no student may be covered by two active rows for the same
+ * (section, subject, school year). A whole-year row (term_scope=0) shares every term, so it
+ * conflicts with any row — whole-year or term-specific — that covers one of its students; but a
+ * whole-year Mix row for some students and a term-specific row for OTHER students can coexist
+ * (e.g. after admin's "Keep one term only" released a Mix teacher's later terms while classmates
+ * stay with another teacher all year). Every grade query already reads coverage per term as
+ * (term_scope = 0 OR term_scope = t), so this is safe for grades. Resolves both sides to real student-ID
  * sets (via resolve_covered_student_ids()) and rejects on any intersection — this is what
  * correctly generalizes to MIX without combinatorial special-casing, while producing the exact
  * same accept/reject behavior as before for every ALL/M/F-only combination. The DB unique key
@@ -702,14 +706,8 @@ function sst_scope_conflict(PDO $pdo, int $sectionId, int $subjectId, int $schoo
     $stmt->execute($params);
     $existing = $stmt->fetchAll();
 
-    foreach ($existing as $row) {
-        $existingTerm = (int) $row['term_scope'];
-        if (($termScope === 0) !== ($existingTerm === 0)) {
-            return 'A whole-year assignment cannot coexist with a term-specific assignment for the same section and subject — deactivate the other one first.';
-        }
-    }
-
-    $sameTermRows = array_values(array_filter($existing, fn($row) => (int) $row['term_scope'] === $termScope));
+    // Rows that share at least one term with the new/edited row.
+    $sameTermRows = array_values(array_filter($existing, fn($row) => $termScope === 0 || (int) $row['term_scope'] === 0 || (int) $row['term_scope'] === $termScope));
     if ($sameTermRows) {
         $newIds = resolve_covered_student_ids($pdo, $sectionId, $sexScope, null, $explicitStudentIds, $majorId);
         $newSet = array_flip($newIds);
@@ -850,9 +848,10 @@ function term_bucket_availability(PDO $pdo, int $sectionId, array $rowsForBucket
  * Returns ['mode' => 'whole_year'|'per_term'|'fresh', 'whole_year' => bucket|null,
  *          'terms' => [1 => bucket, 2 => bucket, 3 => bucket]] where each bucket is
  * term_bucket_availability()'s return shape. 'fresh' means nothing at all has been claimed yet
- * — both a whole-year claim and per-term claims are still genuinely open choices, since the
- * business rule (see sst_scope_conflict()) never lets term_scope=0 coexist with per-term rows
- * once one exists.
+ * — both a whole-year claim and per-term claims are still genuinely open choices. 'whole_year'
+ * means only whole-year rows exist, so the remaining students are offered whole-year too.
+ * 'per_term' means at least one term-specific row exists (possibly alongside whole-year rows,
+ * e.g. after admin's "Keep one term only"); each term's bucket counts whole-year rows too.
  */
 function claim_availability(PDO $pdo, int $sectionId, int $subjectId, int $schoolYearId): array
 {
@@ -868,7 +867,8 @@ function claim_availability(PDO $pdo, int $sectionId, int $subjectId, int $schoo
     $roster = $rosterStmt->fetchAll();
 
     $wholeYearRows = array_values(array_filter($rows, fn($r) => (int) $r['term_scope'] === 0));
-    if ($wholeYearRows) {
+    $termRows = array_values(array_filter($rows, fn($r) => (int) $r['term_scope'] !== 0));
+    if ($wholeYearRows && !$termRows) {
         return ['mode' => 'whole_year', 'whole_year' => term_bucket_availability($pdo, $sectionId, $wholeYearRows, $roster), 'terms' => []];
     }
     if (!$rows) {
@@ -878,7 +878,8 @@ function claim_availability(PDO $pdo, int $sectionId, int $subjectId, int $schoo
 
     $terms = [];
     for ($t = 1; $t <= 3; $t++) {
-        $terms[$t] = term_bucket_availability($pdo, $sectionId, array_values(array_filter($rows, fn($r) => (int) $r['term_scope'] === $t)), $roster);
+        // A whole-year row covers its students in every term, so it counts in each term's bucket.
+        $terms[$t] = term_bucket_availability($pdo, $sectionId, array_values(array_filter($rows, fn($r) => (int) $r['term_scope'] === 0 || (int) $r['term_scope'] === $t)), $roster);
     }
     return ['mode' => 'per_term', 'whole_year' => null, 'terms' => $terms];
 }
@@ -1029,4 +1030,123 @@ function resolve_unique_username(PDO $pdo, string $base, array &$usedInBatch): s
     }
     $usedInBatch[$candidate] = true;
     return $candidate;
+}
+
+
+/**
+ * Admin-only fix for a whole-year assignment that should have covered one term (e.g. a Mix
+ * claim made for "All Terms" by mistake): narrows it to $keepTerm and releases the other two
+ * terms so their students become unclaimed again for whoever really teaches them.
+ *
+ * The kept term is left exactly as it is (items, scores, status, published grades). For each
+ * released term this deletes the assignment's own assessment items and scores, the computed
+ * term grades and failing-grade reasons of the students it covered, and resets the term's
+ * submission status. Refused if a released term is submitted, published, or has ever had a
+ * grade edit request (i.e. was published at some point) — those need the Head Teacher first.
+ *
+ * With $apply = false it only reports what would happen (the admin's preview).
+ *
+ * @return array{ok: bool, error: ?string, terms: array<int, array{status: string, items: int, scores: int}>, keep_empty: bool}
+ */
+function sst_keep_single_term(PDO $pdo, int $sstId, int $keepTerm, bool $apply): array
+{
+    $result = ['ok' => false, 'error' => null, 'terms' => [], 'keep_empty' => false];
+    $rowStmt = $pdo->prepare('SELECT * FROM section_subject_teachers WHERE id = ?');
+    $rowStmt->execute([$sstId]);
+    $row = $rowStmt->fetch();
+    if (!$row || (int) $row['is_active'] !== 1) {
+        $result['error'] = 'Assignment not found or not active.';
+        return $result;
+    }
+    if ((int) $row['term_scope'] !== 0) {
+        $result['error'] = 'This assignment already covers a single term.';
+        return $result;
+    }
+    if ($keepTerm < 1 || $keepTerm > 3) {
+        $result['error'] = 'Pick the term to keep.';
+        return $result;
+    }
+
+    $statusStmt = $pdo->prepare('SELECT status FROM submission_status WHERE section_subject_teacher_id = ? AND term = ?');
+    $countItems = $pdo->prepare('SELECT COUNT(*) FROM assessment_items WHERE section_subject_teacher_id = ? AND term = ?');
+    $countScores = $pdo->prepare('SELECT COUNT(*) FROM student_scores ss JOIN assessment_items ai ON ai.id = ss.assessment_item_id
+        WHERE ai.section_subject_teacher_id = ? AND ai.term = ? AND ss.raw_score IS NOT NULL');
+    $countRequests = $pdo->prepare('SELECT COUNT(*) FROM grade_edit_requests WHERE section_subject_teacher_id = ? AND term = ?');
+    $blocked = [];
+    for ($t = 1; $t <= 3; $t++) {
+        $statusStmt->execute([$sstId, $t]);
+        $status = (string) ($statusStmt->fetchColumn() ?: 'not_started');
+        $countItems->execute([$sstId, $t]);
+        $countScores->execute([$sstId, $t]);
+        $result['terms'][$t] = ['status' => $status, 'items' => (int) $countItems->fetchColumn(), 'scores' => (int) $countScores->fetchColumn()];
+        if ($t === $keepTerm) {
+            continue;
+        }
+        $countRequests->execute([$sstId, $t]);
+        if (in_array($status, ['submitted_for_review', 'published'], true) || (int) $countRequests->fetchColumn() > 0) {
+            $blocked[] = "Term $t (" . (STATUS_LABELS[$status] ?? $status) . ')';
+        }
+    }
+    $result['keep_empty'] = $result['terms'][$keepTerm]['scores'] === 0 && $result['terms'][$keepTerm]['status'] === 'not_started';
+    if ($blocked) {
+        $result['error'] = 'Can\'t release ' . implode(' and ', $blocked) . ' — it has been submitted or published. The Head Teacher must return it first (or, if published, it has to stay).';
+        return $result;
+    }
+
+    $majorId = $row['major_id'] !== null ? (int) $row['major_id'] : null;
+    $explicitIds = $row['sex_scope'] === 'MIX'
+        ? array_map('intval', $pdo->query('SELECT student_id FROM sst_student_claims WHERE section_subject_teacher_id = ' . $sstId)->fetchAll(PDO::FETCH_COLUMN))
+        : [];
+    $conflict = sst_scope_conflict($pdo, (int) $row['section_id'], (int) $row['subject_id'], (int) $row['school_year_id'], $keepTerm, $row['sex_scope'], $sstId, $explicitIds, $majorId);
+    if ($conflict) {
+        $result['error'] = $conflict;
+        return $result;
+    }
+    if (!$apply) {
+        $result['ok'] = true;
+        return $result;
+    }
+
+    $released = array_values(array_diff([1, 2, 3], [$keepTerm]));
+    $covered = resolve_covered_student_ids($pdo, (int) $row['section_id'], $row['sex_scope'], $sstId, [], $majorId);
+    $inTerms = implode(',', $released);
+    $pdo->beginTransaction();
+    try {
+        $pdo->prepare("DELETE ss FROM student_scores ss JOIN assessment_items ai ON ai.id = ss.assessment_item_id
+            WHERE ai.section_subject_teacher_id = ? AND ai.term IN ($inTerms)")->execute([$sstId]);
+        $pdo->prepare("DELETE FROM assessment_items WHERE section_subject_teacher_id = ? AND term IN ($inTerms)")->execute([$sstId]);
+        if ($covered) {
+            // Safe to delete outright: no other active row could have covered these students
+            // in these terms (a whole-year row can't overlap anyone), so these grades came
+            // from this assignment alone.
+            $ph = implode(',', array_fill(0, count($covered), '?'));
+            $args = array_merge([(int) $row['subject_id'], (int) $row['school_year_id']], $covered);
+            $pdo->prepare("DELETE FROM term_grades WHERE subject_id = ? AND school_year_id = ? AND term IN ($inTerms) AND student_id IN ($ph)")->execute($args);
+            $pdo->prepare("DELETE FROM term_grade_fail_reasons WHERE subject_id = ? AND school_year_id = ? AND term IN ($inTerms) AND student_id IN ($ph)")->execute($args);
+        }
+        $pdo->prepare("UPDATE submission_status SET status = 'not_started', submitted_at = NULL, reviewed_by = NULL, reviewed_at = NULL, revision_comment = NULL
+            WHERE section_subject_teacher_id = ? AND term IN ($inTerms)")->execute([$sstId]);
+        $pdo->prepare('UPDATE section_subject_teachers SET term_scope = ? WHERE id = ?')->execute([$keepTerm, $sstId]);
+        $pdo->commit();
+    } catch (Throwable $e) {
+        $pdo->rollBack();
+        $result['error'] = 'Nothing was changed — the update failed: ' . $e->getMessage();
+        return $result;
+    }
+
+    // A component of a combined subject (e.g. MAPEH's Music-Arts): refresh the merged parent
+    // grade for the released terms so it doesn't keep a value built from the deleted one.
+    $parentStmt = $pdo->prepare('SELECT parent_subject_id FROM subjects WHERE id = ?');
+    $parentStmt->execute([(int) $row['subject_id']]);
+    $parentId = $parentStmt->fetchColumn();
+    if ($parentId) {
+        require_once __DIR__ . '/gradeCalc.php';
+        foreach ($covered as $sid) {
+            foreach ($released as $t) {
+                recompute_compound_term_grade((int) $sid, (int) $parentId, $t, (int) $row['school_year_id']);
+            }
+        }
+    }
+    $result['ok'] = true;
+    return $result;
 }
